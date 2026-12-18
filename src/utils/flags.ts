@@ -103,7 +103,17 @@ export function flagsFor(exceptions: ExceptionInfo[], rules: Map<string, RuleInf
   return settings.singleFlag ? out.slice(0, 1) : out;
 }
 
-export function assetState(s: StatusInfo | null): AssetState {
+/**
+ * Restricted Data Mode: the server answers latitude 1, longitude 1 instead of
+ * the real position (seen on a live database, with Device.devicePlans
+ * ["Suspend"]). Such an asset must never be drawn on the map.
+ */
+export function isMaskedPosition(s: StatusInfo | null): boolean {
+  return !!s && s.lat === 1 && s.lng === 1;
+}
+
+export function assetState(s: StatusInfo | null, restricted = false): AssetState {
+  if (restricted || isMaskedPosition(s)) return "restricted";
   if (!s || (s.lat === 0 && s.lng === 0)) return "unknown";
   if (!s.communicating) return "offline";
   return s.driving ? "driving" : "stopped";
@@ -116,6 +126,8 @@ export function buildLiveAssets(input: {
   rules: Map<string, RuleInfo>;
   settings: SharedSettings;
   now: number;
+  /** Devices on a suspended plan (Restricted Data Mode), when known. */
+  restricted?: Set<string>;
 }): LiveAsset[] {
   const enabled = flagRuleSet(input.rules, input.settings);
   const byDevice = new Map<string, ExceptionInfo[]>();
@@ -127,9 +139,31 @@ export function buildLiveAssets(input: {
   const out: LiveAsset[] = [];
   for (const device of input.devices.values()) {
     const status = input.statuses.get(device.id) ?? null;
-    out.push({ device, status, state: assetState(status), flags: flagsFor(byDevice.get(device.id) ?? [], input.rules, enabled, input.settings, input.now) });
+    out.push({ device, status, state: assetState(status, input.restricted?.has(device.id)), flags: flagsFor(byDevice.get(device.id) ?? [], input.rules, enabled, input.settings, input.now) });
   }
   return out.sort((a, b) => a.device.name.localeCompare(b.device.name, undefined, { numeric: true }));
+}
+
+/**
+ * What is flagged now = what the server lists as active on each asset, plus
+ * exceptions that ended recently (for the "keep a flag N hours" setting).
+ *
+ * An exception still going does NOT come back from Get ExceptionEvent with an
+ * open end: its activeTo is the asset's latest data time. So "still going" is
+ * decided only by DeviceStatusInfo.exceptionEvents; anything read separately
+ * with the same id is that same exception and is dropped here.
+ */
+export function mergeLiveExceptions(statuses: Iterable<StatusInfo>, recent: ExceptionInfo[]): ExceptionInfo[] {
+  const out: ExceptionInfo[] = [];
+  const activeIds = new Set<string>();
+  for (const s of statuses) {
+    for (const e of s.active) {
+      activeIds.add(e.id);
+      out.push(e);
+    }
+  }
+  for (const e of recent) if (!activeIds.has(e.id) && e.to !== null) out.push(e);
+  return out;
 }
 
 /** Selected groups plus everything beneath them; null = no restriction. */

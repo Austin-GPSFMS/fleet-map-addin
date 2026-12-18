@@ -12,8 +12,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner, Button } from "@geotab/zenith";
 import type { DeviceInfo, ExceptionInfo, GeotabApi, GeotabGroup, GeotabPageState, GeotabSession, LocalPrefs, RuleInfo, SharedSettings, SharedSettingsRecord, StatusInfo, ZoneInfo } from "./types";
-import { fetchDevices, fetchGroups, fetchIsMetric, fetchLiveExceptions, fetchRules, fetchSession, fetchSharedSettings, fetchStatuses, fetchUserNames, fetchZones, friendlyError, saveSharedSettings } from "./api/geotab";
-import { DEFAULT_SHARED, buildLiveAssets, clampShared, expandGroups, flagCounts, flagRuleSet, scopeAssets } from "./utils/flags";
+import { fetchDevices, fetchGroups, fetchIsMetric, fetchLiveExceptions, fetchRestrictedIds, fetchRules, fetchSession, fetchSharedSettings, fetchStatuses, fetchUserNames, fetchZones, friendlyError, saveSharedSettings } from "./api/geotab";
+import { DEFAULT_SHARED, buildLiveAssets, clampShared, expandGroups, flagCounts, flagRuleSet, mergeLiveExceptions, scopeAssets } from "./utils/flags";
 import { createDemoApi } from "./utils/demo";
 import { loadLocalShared, loadPrefs, saveLocalShared, savePrefs } from "./utils/storage";
 import { timeText } from "./utils/format";
@@ -23,7 +23,7 @@ import { LiveView } from "./components/LiveView";
 import { HistoryView } from "./components/HistoryView";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { Triangle } from "./components/icons";
+import { FlagRow, Triangle } from "./components/icons";
 
 interface AppProps {
   api: GeotabApi | null;
@@ -36,11 +36,8 @@ interface AppProps {
 
 type Tab = "live" | "history";
 
-/**
- * How far back the live map reads exceptions. Long enough to catch one that
- * started days ago and is still going (a unit switched off over a weekend).
- */
-const LIVE_LOOKBACK_MS = 7 * 24 * 3600_000;
+/** Legend chips shown before "show all" when the database has many flag rules. */
+const LEGEND_COLLAPSED = 12;
 
 export default function App({ api: realApi, focusNonce, active }: AppProps) {
   const demoApi = useMemo(() => (realApi ? null : createDemoApi()), [realApi]);
@@ -53,6 +50,8 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
   const [devices, setDevices] = useState<Map<string, DeviceInfo>>(new Map());
   const [rules, setRules] = useState<Map<string, RuleInfo>>(new Map());
   const [zones, setZones] = useState<ZoneInfo[]>([]);
+  const [restricted, setRestricted] = useState<Set<string>>(new Set());
+  const [legendOpen, setLegendOpen] = useState(false);
   const [metric, setMetric] = useState(false);
   const [settingsRec, setSettingsRec] = useState<SharedSettingsRecord | null>(null);
   const [settings, setSettings] = useState<SharedSettings>(DEFAULT_SHARED);
@@ -123,6 +122,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
         setReady(true);
         // Not needed for the first paint.
         fetchZones(api).then((z) => alive && setZones(z)).catch(() => undefined);
+        fetchRestrictedIds(api).then((r) => alive && setRestricted(r));
         if (s) fetchIsMetric(api, s.userName).then((m) => alive && setMetric(m));
       } catch (e) {
         if (alive) setError(friendlyError(e));
@@ -150,9 +150,11 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
     try {
       const t = Date.now();
       const st = await fetchStatuses(api);
-      const ex = await fetchLiveExceptions(api, enabledKey ? enabledKey.split(",") : [], LIVE_LOOKBACK_MS, t);
+      // Active exceptions come with the statuses; a second read is only needed for flags kept after they end.
+      const lingerMs = settings.lingerHours * 3600_000;
+      const recent = lingerMs > 0 ? await fetchLiveExceptions(api, enabledKey ? enabledKey.split(",") : [], lingerMs + 5 * 60_000, t) : [];
       setStatuses(st);
-      setExceptions(ex);
+      setExceptions(mergeLiveExceptions(st.values(), recent));
       setNow(Date.now());
       setUpdatedAt(Date.now());
       setLiveError(null);
@@ -168,7 +170,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
         setRefreshNonce((n) => n + 1);
       }
     }
-  }, [api, enabledKey]);
+  }, [api, enabledKey, settings.lingerHours]);
 
   useEffect(() => {
     if (!ready || !active || tab !== "live") return;
@@ -186,11 +188,18 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
     return list.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   }, [devices, groupScope]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const allAssets = useMemo(() => buildLiveAssets({ devices, statuses, exceptions, rules, settings, now }), [devices, statuses, exceptions, rules, settings, now]);
+  const allAssets = useMemo(() => buildLiveAssets({ devices, statuses, exceptions, rules, settings, now, restricted }), [devices, statuses, exceptions, rules, settings, now, restricted]);
   const flagsById = useMemo(() => new Map(allAssets.map((a) => [a.device.id, a.flags])), [allAssets]);
   const inScope = useMemo(() => scopeAssets(allAssets, { groupScope, selected: selectedSet, flagFilter: new Set() }), [allAssets, groupScope, selectedSet]);
   const shown = useMemo(() => (flagFilter.size ? inScope.filter((a) => a.flags.some((f) => flagFilter.has(f.ruleId))) : inScope), [inScope, flagFilter]);
   const legend = useMemo(() => flagCounts(inScope, rules, enabledRules), [inScope, rules, enabledRules]);
+  // Many flag rules: show the ones in use first, the rest behind "+N more rules".
+  const legendShown = useMemo(() => {
+    if (legendOpen || legend.length <= LEGEND_COLLAPSED) return legend;
+    return legend.filter((l) => l.count > 0 || flagFilter.has(l.rule.id)).slice(0, LEGEND_COLLAPSED * 2);
+  }, [legend, legendOpen, flagFilter]);
+  const legendHidden = legend.length - legendShown.length;
+  const restrictedNames = useMemo(() => allAssets.filter((a) => a.state === "restricted").map((a) => a.device.id), [allAssets]);
   const scopeKey = `${selectedIds.join(",")}|${groupIds.join(",")}|${[...flagFilter].join(",")}`;
 
   const onPick = useCallback((next: Set<string>) => {
@@ -258,7 +267,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
           devices={pickable}
           selected={selectedSet}
           onChange={onPick}
-          renderExtra={(id) => (flagsById.get(id) ?? []).map((f) => <Triangle key={f.ruleId} color={f.color} size={14} title={f.name} />)}
+          renderExtra={(id) => <FlagRow flags={flagsById.get(id) ?? []} max={4} size={14} />}
         />
         <div className="fm-groups-picker">{groups.size ? <GroupFilterPicker groupsById={groups} onChange={setGroupIds} /> : null}</div>
         <Button type="secondary" onClick={() => setRefreshNonce((n) => n + 1)} disabled={liveBusy && tab === "live"}>
@@ -279,7 +288,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
         <div className="fm-subbar fm-noprint">
           <span className="fm-muted">Flags</span>
           <div className="fm-flag-legend">
-            {legend.map(({ rule, count }) => (
+            {legendShown.map(({ rule, count }) => (
               <button key={rule.id} type="button" className={`fm-flag-chip${flagFilter.has(rule.id) ? " fm-flag-chip--on" : ""}`} aria-pressed={flagFilter.has(rule.id)} title={`Show only assets flagged “${rule.name}”`} onClick={() => toggleFlagFilter(rule.id)}>
                 <Triangle color={rule.color} size={15} />
                 {rule.name}
@@ -287,6 +296,11 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
               </button>
             ))}
             {ready && !legend.length ? <span className="fm-muted">No exception rules are set to show as flags — choose them in Settings.</span> : null}
+            {legendHidden > 0 || (legendOpen && legend.length > LEGEND_COLLAPSED) ? (
+              <button type="button" className="fm-link" onClick={() => setLegendOpen((o) => !o)}>
+                {legendOpen ? "Show fewer" : `+${legendHidden} more rule${legendHidden === 1 ? "" : "s"}`}
+              </button>
+            ) : null}
             {flagFilter.size ? (
               <button type="button" className="fm-link" onClick={() => setFlagFilter(new Set())}>
                 Clear filter
@@ -324,7 +338,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
       <div className={`fm-view${tab === "history" ? "" : " fm-view--hidden"}`}>
         <ErrorBoundary label="trips history">
           {ready ? (
-            <HistoryView api={api} devices={devices} selectedIds={selectedIds} rules={rules} zones={zones} metric={metric} prefs={prefs} onPrefs={onPrefs} driverNames={driverNames} ensureDrivers={ensureDrivers} reloadNonce={refreshNonce} />
+            <HistoryView api={api} devices={devices} restrictedIds={restrictedNames} selectedIds={selectedIds} rules={rules} zones={zones} metric={metric} prefs={prefs} onPrefs={onPrefs} driverNames={driverNames} ensureDrivers={ensureDrivers} reloadNonce={refreshNonce} />
           ) : null}
         </ErrorBoundary>
       </div>

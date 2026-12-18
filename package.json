@@ -1,6 +1,6 @@
 {
   "name": "fleet-map-addin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "GPSFMS Fleet Map — MyGeotab add-in: a live map and trips history page whose layout does not change, with multi-asset search at the top and exception-rule flags in the rule's own colour",
   "private": true,
   "type": "module",

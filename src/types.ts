@@ -58,6 +58,8 @@ export interface StatusInfo {
   /** ms in the current driving / stopped state, when the API gives it. */
   stateMs: number | null;
   driverId: string;
+  /** Exceptions the server lists as active on the asset right now (DeviceStatusInfo.exceptionEvents). */
+  active: ExceptionInfo[];
 }
 
 /** One triangle on the map: an exception rule that is active (or recently was) on an asset. */
@@ -74,7 +76,8 @@ export interface Flag {
   count: number;
 }
 
-export type AssetState = "driving" | "stopped" | "offline" | "unknown";
+/** "restricted" = Restricted Data Mode (suspended plan): the server withholds the GPS position. */
+export type AssetState = "driving" | "stopped" | "offline" | "restricted" | "unknown";
 
 export interface LiveAsset {
   device: DeviceInfo;

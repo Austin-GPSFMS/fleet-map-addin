@@ -36,10 +36,10 @@ MOCK = r"""
     { id: "RuleSpeedId", name: "Speeding", color: { r: 255, g: 112, b: 67, a: 255 }, baseType: "Stock" },
   ];
   const exceptions = [
-    { id: "e1", rule: { id: "rOn" }, device: { id: "b1" }, activeFrom: iso(15.4), activeTo: "2050-01-01T00:00:00.000Z" },
-    { id: "e2", rule: { id: "rOff" }, device: { id: "b2" }, activeFrom: iso(40), activeTo: "2050-01-01T00:00:00.000Z" },
+    { id: "e1", rule: { id: "rOn" }, device: { id: "b1" }, activeFrom: iso(15.4), activeTo: iso(0.01) },
+    { id: "e2", rule: { id: "rOff" }, device: { id: "b2" }, activeFrom: iso(40 * 24), activeTo: iso(30) },
     { id: "e3", rule: { id: "rHot" }, device: { id: "b3" }, activeFrom: iso(30), activeTo: iso(29) },
-    { id: "e4", rule: { id: "rOff" }, device: { id: "b3" }, activeFrom: iso(3), activeTo: "2050-01-01T00:00:00.000Z" },
+    { id: "e4", rule: { id: "rOff" }, device: { id: "b3" }, activeFrom: iso(3), activeTo: iso(0.01) },
     { id: "e5", rule: { id: "RuleSpeedId" }, device: { id: "b1" }, activeFrom: iso(1), activeTo: iso(0.9) },
   ];
   const handle = (method, p) => {
@@ -53,7 +53,7 @@ MOCK = r"""
       if (t === "Device") return devices;
       if (t === "Rule") return rules;
       if (t === "User") return [{ name: "pat.demo@example.com", isMetric: true }];
-      if (t === "DeviceStatusInfo") return devices.map((d, i) => ({ device: { id: d.id }, latitude: 38.4 + i * 0.05, longitude: -98.7 + i * 0.07, bearing: 45, speed: i === 0 ? 64 : 0, dateTime: iso(0.01), isDeviceCommunicating: true, isDriving: i === 0, currentStateDuration: "02:10:00", driver: "UnknownDriverId" }));
+      if (t === "DeviceStatusInfo") return devices.map((d, i) => ({ device: { id: d.id }, latitude: 38.4 + i * 0.05, longitude: -98.7 + i * 0.07, bearing: 45, speed: i === 0 ? 64 : 0, dateTime: iso(0.01), isDeviceCommunicating: true, isDriving: i === 0, currentStateDuration: "02:10:00", driver: "UnknownDriverId", exceptionEvents: exceptions.filter((e) => e.device.id === d.id && ["e1", "e2", "e4"].includes(e.id)) }));
       if (t === "ExceptionEvent") return exceptions.filter((e) => (!s.ruleSearch || e.rule.id === s.ruleSearch.id) && (!s.deviceSearch || e.device.id === s.deviceSearch.id));
       return [];
     }
@@ -115,7 +115,10 @@ with sync_playwright() as p:
     page.goto(BASE + "index.html")
     page.wait_for_selector(".fm-mk")
     ok(page.get_by_text("Standalone preview").is_visible(), "standalone: preview banner")
-    ok(page.locator(".fm-row").count() == 16 and page.locator(".fm-mk").count() == 16, "live: 16 assets in the list and on the map")
+    ok(page.locator(".fm-row").count() == 16 and page.locator(".fm-mk").count() == 15, "live: 16 assets in the list, 15 on the map")
+    crane = page.locator(".fm-row", has_text="Demo Crane 112")
+    ok("Restricted Data Mode" in crane.inner_text() and marker(page, "Demo Crane 112").count() == 0, "restricted data mode: listed and labelled, never drawn on the map")
+    ok(page.get_by_text("1 not on the map").is_visible(), "restricted data mode: the list says how many are not on the map")
     box = page.locator(".fm-picker").bounding_box()
     ok(box["y"] < 60 and box["width"] > 300, "search box sits in the top bar, not a side panel")
     ok(flag_colors(page, "Demo Loader 101") == ["#2e7d32"], "flag colour = rule colour: Ignition ON is green")
@@ -141,6 +144,12 @@ with sync_playwright() as p:
     ok(page.locator(".fm-row").count() == 16, "search: Clear shows every asset again")
 
     # Flag filter.
+    crane.click()
+    page.wait_for_selector(".fm-detail")
+    detail = page.locator(".fm-detail").inner_text()
+    ok("GPS coordinates are currently unavailable" in detail and "Unavailable (Restricted Data Mode)" in detail and "Ignition OFF" in detail, "restricted data mode: asset panel explains it and still lists its events")
+    ok(page.locator(".fm-detail-actions button", has_text="Locate").is_disabled(), "restricted data mode: Locate is off")
+    page.locator(".fm-back").click()
     page.locator(".fm-flag-chip", has_text="High coolant temp").click()
     ok(page.locator(".fm-row").count() == 1 and "Service Truck 104" in page.locator(".fm-row").inner_text(), "legend chip filters to the assets carrying that flag")
     page.get_by_text("Clear filter").click()
@@ -204,7 +213,7 @@ with sync_playwright() as p:
     page.screenshot(path=str(SHOTS / "6-settings.png"))
     page.get_by_role("button", name="Save").click()
     page.wait_for_selector(".fm-drawer", state="detached")
-    page.wait_for_function("document.querySelectorAll('.fm-mk').length === 16")
+    page.wait_for_function("document.querySelectorAll('.fm-mk').length === 15")
     ok(flag_colors(page, "Demo Service Truck 104") == ["#2e7d32"] and chip_count(page, "High coolant temp") == 0, "settings: 1-hour clearing drops the flag that ended 2 hours ago")
 
     # ================= Part 2: inside MyGeotab (mock api) =================
@@ -213,7 +222,7 @@ with sync_playwright() as p:
     page.wait_for_selector(".fm-mk")
     ok(page.get_by_text("Standalone preview").count() == 0 and page.locator(".fm-row").count() == 3, "MyGeotab: the database's assets, no preview banner")
     ok(flag_colors(page, "Demo Rig 1") == ["#2e7d32"] and flag_colors(page, "Demo Rig 2") == ["#0000ff"], "MyGeotab: colours read from the database's rules")
-    ok(flag_colors(page, "Demo Rig 3") == ["#0000ff"], "MyGeotab: an exception that ended 29 hours ago has cleared; one going for days still shows")
+    ok(flag_colors(page, "Demo Rig 3") == ["#0000ff"], "MyGeotab: an exception that ended 29 hours ago has cleared; one going for 40 days (last data 30 h ago) still shows")
     ok(page.evaluate("window.__db.log.filter(l => l === 'Get:ExceptionEvent').length") % 3 == 0, "MyGeotab: one exception request per flag rule")
     page.locator(".fm-row", has_text="Demo Rig 1").click()
     page.wait_for_selector(".fm-kv")

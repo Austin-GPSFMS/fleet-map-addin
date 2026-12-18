@@ -21,11 +21,12 @@ export function Triangle({ color, size = 14, title }: { color: string; size?: nu
   return <span className="fm-tri" title={title} dangerouslySetInnerHTML={{ __html: triangleSvg(color, size) }} />;
 }
 
-const STATE_COLOR: Record<AssetState, string> = { driving: "#1a73e8", stopped: "#1a73e8", offline: "#8a9099", unknown: "#8a9099" };
+const STATE_COLOR: Record<AssetState, string> = { driving: "#1a73e8", stopped: "#1a73e8", offline: "#8a9099", restricted: "#8a9099", unknown: "#8a9099" };
 
 function glyph(state: AssetState, bearing: number): string {
   if (state === "driving") return `<svg width="14" height="14" viewBox="0 0 14 14" style="transform:rotate(${Math.round(bearing)}deg)"><path d="M7 1.5 11.5 12 7 9.6 2.5 12Z" fill="#fff"/></svg>`;
   if (state === "stopped") return `<svg width="14" height="14" viewBox="0 0 14 14"><rect x="3.5" y="3.5" width="7" height="7" rx="1" fill="#fff"/></svg>`;
+  if (state === "restricted") return `<svg width="14" height="14" viewBox="0 0 14 14"><rect x="3" y="6.2" width="8" height="5.6" rx="1" fill="#fff"/><path d="M4.8 6.2V4.6a2.2 2.2 0 0 1 4.4 0v1.6" fill="none" stroke="#fff" stroke-width="1.5"/></svg>`;
   return `<svg width="14" height="14" viewBox="0 0 14 14"><path d="M3 3l8 8M11 3l-8 8" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 }
 
@@ -48,4 +49,21 @@ export function StateDot({ state }: { state: AssetState }) {
   return <span className={`fm-state fm-state--${state}`} dangerouslySetInnerHTML={{ __html: glyph(state, 0) }} />;
 }
 
-export const STATE_LABEL: Record<AssetState, string> = { driving: "Driving", stopped: "Stopped", offline: "Not communicating", unknown: "No position yet" };
+export const STATE_LABEL: Record<AssetState, string> = { driving: "Driving", stopped: "Stopped", offline: "Not communicating", restricted: "Restricted Data Mode", unknown: "No position yet" };
+
+/** A fixed number of triangles, then "+N" — so a long list of flags never runs over the text beside it. */
+export function FlagRow({ flags, max, size = 16, titleOf }: { flags: Flag[]; max: number; size?: number; titleOf?: (f: Flag) => string }) {
+  const rest = flags.slice(max);
+  return (
+    <>
+      {flags.slice(0, max).map((f) => (
+        <Triangle key={f.ruleId} color={f.color} size={size} title={titleOf ? titleOf(f) : f.name} />
+      ))}
+      {rest.length ? (
+        <span className="fm-flag-more" title={rest.map((f) => (titleOf ? titleOf(f) : f.name)).join("\n")}>
+          +{rest.length}
+        </span>
+      ) : null}
+    </>
+  );
+}

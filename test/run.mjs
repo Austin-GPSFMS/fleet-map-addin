@@ -101,9 +101,15 @@ await check("live map through the loaders: positions, flags, legend counts, scop
   assert.equal(rs.get("rIgnOff").color, "#0000ff");
   const enabled = m.flagRuleSet(rs, S);
   assert.equal(enabled.has("RulePostedSpeedingId"), false);
-  const exceptions = await m.fetchLiveExceptions(a, [...enabled], 7 * 24 * H, now);
+  const recent = await m.fetchLiveExceptions(a, [...enabled], 12 * H, now);
   assert.equal(a.log.filter((l) => l === "Get:ExceptionEvent").length, enabled.size); // one request per flag rule
-  assert.ok(exceptions.every((e) => enabled.has(e.ruleId)));
+  assert.ok(recent.every((e) => enabled.has(e.ruleId)));
+  // The server gives a still-going exception an end (the asset's latest data time), so the separate read
+  // alone would call it "ended". What is active comes from DeviceStatusInfo; the same id is not counted twice.
+  assert.ok(recent.every((e) => e.to !== null));
+  const exceptions = m.mergeLiveExceptions(statuses.values(), recent);
+  assert.equal(new Set(exceptions.map((e) => e.id)).size, exceptions.length);
+  assert.equal(exceptions.filter((e) => e.to === null).length, 16 + 2); // ignition on/off per asset + battery drain + not running
   const assets = m.buildLiveAssets({ devices, statuses, exceptions, rules: rs, settings: S, now });
   const by = (name) => assets.find((x) => x.device.name === name);
   const names = (x) => x.flags.map((f) => f.name);
@@ -114,6 +120,14 @@ await check("live map through the loaders: positions, flags, legend counts, scop
   assert.deepEqual(names(by("Demo Hauler 106")), ["Ignition OFF", "Battery drain"]); // both going: most recently started first
   assert.deepEqual(names(by("Demo Dozer 109")), ["Ignition OFF"]); // idle ended 20 h ago → cleared
   assert.equal(by("Demo Loader 108").state, "offline");
+  // Restricted Data Mode: the server answers 1, 1 — never a real position; flags still apply.
+  assert.equal(by("Demo Crane 112").state, "restricted");
+  assert.deepEqual([by("Demo Crane 112").status.lat, by("Demo Crane 112").status.lng], [1, 1]);
+  assert.deepEqual(names(by("Demo Crane 112")), ["Ignition OFF"]);
+  assert.deepEqual([...(await m.fetchRestrictedIds(a))], ["bC"]); // by plan, from the full Device entity
+  assert.equal(m.buildLiveAssets({ devices, statuses, exceptions, rules: rs, settings: S, now, restricted: new Set(["b1"]) }).find((x) => x.device.id === "b1").state, "restricted");
+  assert.deepEqual(by("Demo Loader 101").flags.map((f) => f.ongoing), [true]);
+  assert.equal(by("Demo Service Truck 104").flags[1].ongoing, false);
   assert.equal(by("Demo Loader 101").state, "driving");
   const counts = Object.fromEntries(m.flagCounts(assets, rs, enabled).map((c) => [c.rule.name, c.count]));
   assert.deepEqual(counts, { "Battery drain": 1, "Extended idle": 1, "High coolant temp": 1, "Ignition OFF": 10, "Ignition ON": 6, "Ignition ON and not running": 1 });
@@ -135,6 +149,13 @@ await check("status + fault shapes", async () => {
   assert.equal(m.assetState({ ...s, communicating: false }), "offline");
   assert.equal(m.assetState({ ...s, lat: 0, lng: 0 }), "unknown");
   assert.equal(m.assetState(null), "unknown");
+  assert.equal(m.assetState({ ...s, lat: 1, lng: 1 }), "restricted");
+  assert.equal(m.assetState(s, true), "restricted");
+  assert.equal(m.isMaskedPosition({ ...s, lat: 1, lng: 1.0001 }), false);
+  const withActive = m.normalizeStatus({ device: { id: "b1" }, latitude: 48.1, longitude: -102.9, dateTime: "2026-12-17T17:59:00Z", exceptionEvents: [{ id: "x1", rule: { id: "on" }, device: { id: "b1" }, activeFrom: "2026-03-11T18:06:34Z", activeTo: "2026-12-17T17:15:09Z" }, { rule: {} }] });
+  assert.deepEqual(withActive.active, [{ id: "x1", ruleId: "on", deviceId: "b1", from: Date.parse("2026-03-11T18:06:34Z"), to: null }]);
+  // Linger 0: nothing but what the server lists as active.
+  assert.equal(m.mergeLiveExceptions([withActive], [{ id: "x1", ruleId: "on", deviceId: "b1", from: 1, to: 5 }, { id: "x2", ruleId: "cool", deviceId: "b1", from: 1, to: 5 }]).length, 2);
   assert.equal(m.normalizeStatus({ device: { id: "b1" } }), null);
   const faults = await m.fetchRecentFaults(api(), "b4", 24);
   assert.equal(faults.length, 1); // same code twice → newest only
@@ -164,9 +185,26 @@ await check("trips through the loaders: path per trip, exceptions on the path, s
   assert.equal(zones.length, 5);
   const from = new Date(now - 30 * H), to = new Date(now);
   const ids = ["b1", "b2", "b3"];
-  const data = await m.fetchHistory(a, ids, from, to);
-  assert.equal(a.log.filter((l) => /Trip|LogRecord/.test(l)).length, 6);
-  assert.ok(data.trips.length >= 4);
+  // Step 1: the list — trips + exceptions only, no GPS points yet.
+  const list = await m.fetchTripList(a, ids, from, to);
+  assert.equal(a.log.filter((l) => /LogRecord/.test(l)).length, 0);
+  assert.equal(a.log.filter((l) => l === "Get:Trip").length, 3);
+  assert.ok(list.trips.length >= 4);
+  assert.ok(list.exceptions.every((e) => e.to !== null));
+  // Step 2: paths only for the asset-days that have trips, newest first, delivered in batches.
+  const windows = m.pathWindows(list.trips, m.dayKey);
+  assert.ok(windows.length >= 3 && windows.length <= 6);
+  for (let i = 1; i < windows.length; i++) assert.ok(windows[i - 1].from >= windows[i].from);
+  let logs = new Map(), batches = 0;
+  const cut = await m.fetchPaths(a, windows, (pts, done, total) => { logs = m.mergePoints(logs, pts); batches += 1; assert.ok(done <= total); });
+  assert.deepEqual(cut, []);
+  assert.equal(batches, Math.ceil(windows.length / 4));
+  assert.equal(a.log.filter((l) => /LogRecord/.test(l)).length, windows.length);
+  for (const pts of logs.values()) for (let i = 1; i < pts.length; i++) assert.ok(pts[i - 1].t < pts[i].t); // merged in time order, no repeats
+  let stopped = 0;
+  await m.fetchPaths(a, windows, () => { stopped += 1; return false; }); // a new selection stops the old read
+  assert.equal(stopped, 1);
+  const data = { trips: list.trips, exceptions: list.exceptions, logs };
   const trips = m.buildTrips({ trips: data.trips, logs: data.logs, exceptions: data.exceptions, rules: rs, zones, addresses: new Map(), assetNames: new Map(ids.map((id) => [id, `Demo ${id}`])), assetOrder: ids, from: from.getTime(), to: to.getTime() });
   assert.equal(trips.length, data.trips.length);
   for (let i = 1; i < trips.length; i++) assert.ok(trips[i - 1].start <= trips[i].start);

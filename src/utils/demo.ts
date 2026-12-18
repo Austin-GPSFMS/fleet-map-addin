@@ -39,11 +39,15 @@ const GROUPS = [
 
 const KINDS = ["Loader", "Dozer", "Pump Truck", "Service Truck", "Crane", "Hauler", "Pickup"];
 
+/** One demo asset is on a suspended plan: Restricted Data Mode, position withheld. */
+const RESTRICTED_INDEX = 11;
+
 const DEVICES = Array.from({ length: 16 }, (_, i) => ({
   id: `b${(i + 1).toString(16).toUpperCase()}`,
   name: `Demo ${KINDS[i % KINDS.length]} ${101 + i}`,
   serialNumber: `G9DEMO${String(i + 1).padStart(6, "0")}`,
   groups: [{ id: i % 2 ? "gSouth" : "gNorth" }],
+  devicePlans: i === RESTRICTED_INDEX ? ["Suspend"] : ["ProPlus"],
 }));
 
 const SITES: Array<{ name: string; at: [number, number] }> = [
@@ -187,15 +191,18 @@ function liveState(i: number) {
 }
 
 function statuses(now: number) {
+  const live = liveExceptions(now);
   return DEVICES.map((d, i) => {
     const r = rng(i * 31 + 5);
+    const masked = i === RESTRICTED_INDEX;
     const site = SITES[i % SITES.length].at;
     const state = liveState(i);
     const drift = state === "driving" ? ((now / 60_000) % 30) / 2000 : 0;
     return {
       device: { id: d.id },
-      latitude: site[0] + (r() - 0.5) * 0.09 + drift,
-      longitude: site[1] + (r() - 0.5) * 0.12 + drift,
+      // Restricted Data Mode: the server answers 1, 1 instead of the position.
+      latitude: masked ? 1 : site[0] + (r() - 0.5) * 0.09 + drift,
+      longitude: masked ? 1 : site[1] + (r() - 0.5) * 0.12 + drift,
       bearing: Math.round(r() * 360),
       speed: state === "driving" ? 40 + Math.round(r() * 50) : 0,
       dateTime: new Date(state === "offline" ? now - 3 * DAY : now - 20_000).toISOString(),
@@ -203,6 +210,11 @@ function statuses(now: number) {
       isDriving: state === "driving",
       currentStateDuration: span((0.2 + r() * 5) * HOUR),
       driver: i % 3 === 0 ? { id: `u${i % 4}` } : "UnknownDriverId",
+      // What is active on the asset right now.
+      exceptionEvents: live.filter((e) => e.ongoing && e.device.id === d.id).map(({ ongoing, ...e }) => {
+        void ongoing;
+        return e;
+      }),
     };
   });
 }
@@ -213,8 +225,9 @@ function liveExceptions(now: number) {
     rule: { id: rule },
     device: { id: DEVICES[dev].id },
     activeFrom: new Date(now - startH * HOUR).toISOString(),
-    // Still going: the server answers with a far-future end.
-    activeTo: endH === null ? "2050-01-01T00:00:00.000Z" : new Date(now - endH * HOUR).toISOString(),
+    // Still going: like the real server, the end is the asset's latest data time — not an open end.
+    activeTo: new Date(endH === null ? now - 20_000 : now - endH * HOUR).toISOString(),
+    ongoing: endH === null,
   });
   const out = DEVICES.map((_, i) => {
     const s = liveState(i);
@@ -278,7 +291,8 @@ export function createDemoApi(clock: () => number = Date.now): DemoApi {
         case "Group":
           return GROUPS;
         case "Device":
-          return DEVICES;
+          // As on the real server, devicePlans only comes with the full entity.
+          return (p as { propertySelector?: unknown }).propertySelector ? DEVICES.map(({ devicePlans, ...d }) => (void devicePlans, d)) : DEVICES;
         case "Rule":
           return RULES;
         case "Zone":
@@ -290,7 +304,10 @@ export function createDemoApi(clock: () => number = Date.now): DemoApi {
           return statuses(now);
         case "ExceptionEvent": {
           const ruleId = (s.ruleSearch as { id?: string } | undefined)?.id;
-          let rows: Array<Record<string, unknown>> = liveExceptions(now);
+          let rows: Array<Record<string, unknown>> = liveExceptions(now).map(({ ongoing, ...e }) => {
+            void ongoing;
+            return e;
+          });
           if (devId) rows = rows.filter((e) => (e.device as { id: string }).id === devId).concat(tripExceptions(devId, Date.parse(s.fromDate ?? ""), Date.parse(s.toDate ?? ""), now));
           return rows.filter((e) => (!ruleId || (e.rule as { id: string }).id === ruleId) && overlap(Date.parse(e.activeFrom as string), Math.min(Date.parse(e.activeTo as string), now), s));
         }

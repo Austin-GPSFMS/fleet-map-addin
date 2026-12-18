@@ -13,8 +13,12 @@ put when MyGeotab's own Map page is redesigned.
 * **Why it is flagged, on the map page.** Click an asset: **Events** lists
   each rule by name with how long it has been active (or when it ended), and
   **Engine faults, last 24 hours** lists the fault codes on that asset.
-* **Flags clear.** A flag stays for a set number of hours after its exception
-  ends (default 12, 0–72 in Settings), then disappears.
+* **Flags clear.** A flag shows while the server lists the exception as active
+  on the asset, and stays for a set number of hours after it ends (default 12,
+  0–72 in Settings), then disappears.
+* **Restricted Data Mode.** An asset on a suspended plan has no GPS position
+  (the server answers latitude 1, longitude 1). It is listed and labelled,
+  its events still show, and it is never drawn on the map.
 * **Legend = filter.** The row under the top bar lists every flag rule with a
   count; click one to show only the assets carrying it.
 * **Trips history** for up to 25 selected assets, up to 31 days: trips by day,
@@ -32,6 +36,9 @@ Esri World Imagery satellite tiles.
   Geotab gives add-ins no way to move the search box on their page. Users open
   **Fleet Map** from the menu instead of Map.
 * The base map is OpenStreetMap / Esri, not Google: no Street View, no traffic.
+* A database with many custom rules gets a long legend: it shows the rules in
+  use first, the rest behind "+N more rules". Untick rules you don't want as
+  flags in Settings.
 * Names on tightly packed assets overlap (no leader lines yet) — zoom in, or
   switch **Names** off and hover.
 * Times are shown in the browser's time zone.
@@ -57,30 +64,45 @@ per-browser preferences.
 Once per page open: `Get` `Group`, `Device` (active), `Rule`, `Zone`,
 `AddInData`, `User` (unit preference).
 
-Live map, every refresh (default 30 s, only while the Live tab is showing and
-the user is on the page): one `Get DeviceStatusInfo`, and one multiCall of
-`Get ExceptionEvent` — one request per flag rule, last 7 days — or a single
-fleet-wide request above 25 flag rules. Opening an asset: one `Get FaultData`
-for it, plus `Get Diagnostic` for codes not yet seen.
+Also once, in the background: the full `Device` entity, to read `devicePlans`
+(it cannot be asked for with a propertySelector) and mark suspended-plan
+assets as Restricted Data Mode.
 
-Trips history, per load: one multiCall per 8 assets with `Get Trip`,
-`Get LogRecord`, `Get ExceptionEvent` for each; then `GetAddresses` for stops
-outside a zone and `GetRoadMaxSpeeds` per asset (both optional — a failure
-only loses the address or the posted limit).
+Live map, every refresh (default 30 s, only while the Live tab is showing and
+the user is on the page): one `Get DeviceStatusInfo` — its `exceptionEvents`
+are the exceptions active on each asset now. If flags are kept after they end
+(`lingerHours` > 0), also one multiCall of `Get ExceptionEvent`, one request
+per flag rule over just that many hours (a single fleet-wide request above 25
+flag rules). Opening an asset: one `Get FaultData` for it, plus
+`Get Diagnostic` for codes not yet seen.
+
+Trips history loads in the order the screen needs it:
+
+1. `Get Trip` + `Get ExceptionEvent` per asset (one multiCall per 12 assets) —
+   the trip list and stop markers show as soon as this lands.
+2. `Get LogRecord` only for the asset-days that have trips, from the day's
+   first trip start to its last stop, newest day first, 4 per multiCall, drawn
+   as each batch arrives.
+3. `GetAddresses` for stops outside a zone and `GetRoadMaxSpeeds` per asset
+   (both optional — a failure only loses the address or the posted limit).
 
 Writes: `Add` / `Set` on `AddInData` only.
 
-## Verify on the first live run
+## Learned on the first live run (v1.1.0)
 
-1. An exception that is still going: the code treats a missing `activeTo` or
-   one in the future as "active now". Check one against MyGeotab's Exceptions
-   report.
-2. An exception that started more than 7 days ago and is still going — whether
-   `Get ExceptionEvent` returns it for a 7-day window. If not, raise
-   `LIVE_LOOKBACK_MS` in `src/App.tsx`.
-3. The menu position: `config.json` uses `"path": "ActivityLink/"`.
-4. OpenStreetMap / Esri tiles load from the client's network.
-5. `GetRoadMaxSpeeds` returns limits (hover a trip path).
+* A still-going exception does **not** come back from `Get ExceptionEvent`
+  with an open end: its `activeTo` is the asset's latest data time. "Active
+  now" is therefore taken only from `DeviceStatusInfo.exceptionEvents`.
+* Restricted Data Mode: `DeviceStatusInfo` latitude 1 / longitude 1, and
+  `Device.devicePlans` contains `Suspend`.
+
+## Still to verify
+
+1. The menu position: `config.json` uses `"path": "ActivityLink/"`.
+2. `GetRoadMaxSpeeds` returns limits (hover a trip path).
+3. Refresh cost on a large database: `DeviceStatusInfo` is about 2 KB per
+   asset with its active exceptions — raise the refresh interval in Settings
+   if needed.
 
 ## Develop
 

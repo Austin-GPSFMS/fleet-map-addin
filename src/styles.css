@@ -47,6 +47,7 @@ html, body, #root { margin: 0; padding: 0; height: 100%; }
 .fm-link:disabled { color: #9ca3af; cursor: default; text-decoration: none; }
 .fm-empty { padding: 16px 14px; color: var(--fm-mute); font-size: 13px; line-height: 1.45; }
 .fm-progress { color: var(--gpsfms-navy); }
+.fm-paths { padding: 6px 14px; font-size: 12px; background: var(--gpsfms-blue-soft); border-bottom: 1px solid var(--fm-line); }
 .fm-tri { display: inline-flex; flex: none; line-height: 0; vertical-align: middle; }
 .fm-error { display: flex; flex-direction: column; gap: 8px; }
 .fm-error pre { font-size: 11px; overflow: auto; margin: 0; }
@@ -76,7 +77,7 @@ html, body, #root { margin: 0; padding: 0; height: 100%; }
 .fm-picker-row:hover { background: var(--gpsfms-light); }
 .fm-picker-row input { width: 16px; height: 16px; flex: none; accent-color: var(--gpsfms-navy); }
 .fm-picker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fm-picker-extra { display: inline-flex; gap: 2px; }
+.fm-picker-extra { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 .fm-picker-serial { font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* ---- Second row: flag legend (live) / period (history) ---- */
@@ -110,9 +111,11 @@ html, body, #root { margin: 0; padding: 0; height: 100%; }
 .fm-row:hover { background: var(--gpsfms-light); }
 .fm-row-main { flex: 1; min-width: 0; }
 .fm-row-name { font-weight: 500; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fm-row-flags { display: inline-flex; gap: 2px; flex: none; }
+.fm-row-flags { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.fm-flag-more { font-size: 11px; font-weight: 700; color: var(--fm-mute); margin-left: 2px; white-space: nowrap; cursor: default; }
+.fm-row-main .fm-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fm-state { width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: none; background: #1a73e8; }
-.fm-state--offline, .fm-state--unknown { background: #8a9099; }
+.fm-state--offline, .fm-state--unknown, .fm-state--restricted { background: #8a9099; }
 
 .fm-detail { padding: 12px 14px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
 .fm-detail-head { display: flex; align-items: center; gap: 8px; }

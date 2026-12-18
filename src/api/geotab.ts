@@ -229,7 +229,39 @@ export function normalizeStatus(raw: unknown): StatusInfo | null {
     driving: r.isDriving === true,
     stateMs: r.currentStateDuration != null ? parseTimeSpan(r.currentStateDuration) : null,
     driverId: driverId === "UnknownDriverId" ? "" : driverId,
+    active: activeExceptions(r.exceptionEvents, deviceId),
   };
+}
+
+/** DeviceStatusInfo.exceptionEvents: the exceptions active on the asset now. */
+function activeExceptions(raw: unknown, deviceId: string): ExceptionInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ExceptionInfo[] = [];
+  for (const e of raw as Array<Record<string, unknown>>) {
+    const ruleId = refId(e?.rule);
+    const from = typeof e?.activeFrom === "string" ? Date.parse(e.activeFrom) : NaN;
+    if (!ruleId || !Number.isFinite(from)) continue;
+    out.push({ id: typeof e.id === "string" ? e.id : `${ruleId}|${deviceId}|${from}`, ruleId, deviceId, from, to: null });
+  }
+  return out;
+}
+
+/**
+ * Ids of devices on a suspended plan (MyGeotab's "Restricted Data Mode").
+ * devicePlans can't be asked for with a propertySelector, so this reads the
+ * full Device entity — done once, in the background, after the first paint.
+ */
+export async function fetchRestrictedIds(api: GeotabApi): Promise<Set<string>> {
+  const out = new Set<string>();
+  try {
+    const rows = await apiCall<Array<{ id?: string; devicePlans?: unknown }>>(api, "Get", { typeName: "Device", search: { fromDate: new Date().toISOString() }, resultsLimit: RESULTS_LIMIT });
+    for (const d of rows) {
+      if (d?.id && Array.isArray(d.devicePlans) && d.devicePlans.some((p) => typeof p === "string" && /suspend/i.test(p))) out.add(d.id);
+    }
+  } catch {
+    /* the masked position (1, 1) still identifies them */
+  }
+  return out;
 }
 
 export async function fetchStatuses(api: GeotabApi): Promise<Map<string, StatusInfo>> {
@@ -246,9 +278,10 @@ export async function fetchStatuses(api: GeotabApi): Promise<Map<string, StatusI
 const PER_RULE_MAX = 25;
 
 /**
- * Exceptions of the flag rules that are going now or ended inside the
- * look-back. One request per rule (in a single multiCall) keeps noisy stock
- * rules out of the answer.
+ * Exceptions of the flag rules inside the look-back — used only to find the
+ * ones that ended recently (what is active now comes with DeviceStatusInfo).
+ * One request per rule (in a single multiCall) keeps noisy stock rules out of
+ * the answer.
  */
 export async function fetchLiveExceptions(api: GeotabApi, ruleIds: string[], lookbackMs: number, now: number): Promise<ExceptionInfo[]> {
   if (!ruleIds.length) return [];
@@ -309,51 +342,114 @@ export async function fetchRecentFaults(api: GeotabApi, deviceId: string, hours:
 // Trips history
 // ---------------------------------------------------------------------------
 
-export interface HistoryLoad {
+export interface TripListLoad {
   trips: TripRaw[];
-  logs: Map<string, LogPoint[]>;
   exceptions: ExceptionInfo[];
-  /** Devices whose GPS log came back at the result limit (path may be cut short). */
-  truncated: string[];
 }
 
-/** Devices per multiCall (3 requests each). */
-const HISTORY_CHUNK = 8;
+/** Devices per multiCall for the trip list (2 requests each). */
+const TRIP_CHUNK = 12;
 
-export async function fetchHistory(api: GeotabApi, deviceIds: string[], from: Date, to: Date, onProgress?: (done: number, total: number) => void): Promise<HistoryLoad> {
-  const out: HistoryLoad = { trips: [], logs: new Map(), exceptions: [], truncated: [] };
+/**
+ * Step 1 of trips history — the part the list needs: trips and exceptions.
+ * Small and quick; the GPS path is read afterwards (fetchPaths).
+ */
+export async function fetchTripList(api: GeotabApi, deviceIds: string[], from: Date, to: Date): Promise<TripListLoad> {
+  const out: TripListLoad = { trips: [], exceptions: [] };
   const span = { fromDate: from.toISOString(), toDate: to.toISOString() };
   const now = Date.now();
-  for (let i = 0; i < deviceIds.length; i += HISTORY_CHUNK) {
-    const chunk = deviceIds.slice(i, i + HISTORY_CHUNK);
+  for (let i = 0; i < deviceIds.length; i += TRIP_CHUNK) {
+    const chunk = deviceIds.slice(i, i + TRIP_CHUNK);
     const calls: Array<[string, unknown]> = [];
     for (const id of chunk) {
       const search = { ...span, deviceSearch: { id } };
       calls.push(["Get", { typeName: "Trip", search, resultsLimit: RESULTS_LIMIT }]);
-      calls.push(["Get", { typeName: "LogRecord", search, resultsLimit: RESULTS_LIMIT }]);
       calls.push(["Get", { typeName: "ExceptionEvent", search, resultsLimit: RESULTS_LIMIT }]);
     }
     const res = await apiMultiCall<unknown[]>(api, calls);
-    chunk.forEach((id, n) => {
-      for (const r of res[n * 3] ?? []) {
+    chunk.forEach((_, n) => {
+      for (const r of res[n * 2] ?? []) {
         const t = normalizeTrip(r);
         if (t) out.trips.push(t);
       }
-      const rawLogs = res[n * 3 + 1] ?? [];
-      if (rawLogs.length >= RESULTS_LIMIT) out.truncated.push(id);
-      const pts: LogPoint[] = [];
-      for (const r of rawLogs) {
-        const p = normalizeLog(r);
-        if (p) pts.push(p);
-      }
-      pts.sort((a, b) => a.t - b.t);
-      out.logs.set(id, pts);
-      for (const r of res[n * 3 + 2] ?? []) {
+      for (const r of res[n * 2 + 1] ?? []) {
         const e = normalizeException(r, now);
-        if (e) out.exceptions.push(e);
+        // Inside a finished period an exception always has its end; one "still going" ends at the period's end.
+        if (e) out.exceptions.push(e.to === null ? { ...e, to: Math.min(now, to.getTime()) } : e);
       }
     });
-    onProgress?.(Math.min(deviceIds.length, i + chunk.length), deviceIds.length);
+  }
+  return out;
+}
+
+export interface PathWindow {
+  deviceId: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * The stretches of time GPS points are needed for: per asset, per local day,
+ * from the day's first trip start to its last trip stop. Days and assets
+ * without trips are never asked for. Newest first, so the latest day draws first.
+ */
+export function pathWindows(trips: TripRaw[], dayOf: (t: number) => string): PathWindow[] {
+  const m = new Map<string, PathWindow>();
+  for (const t of trips) {
+    const key = `${t.deviceId}|${dayOf(t.start)}`;
+    const w = m.get(key);
+    if (!w) m.set(key, { deviceId: t.deviceId, from: t.start, to: t.stop });
+    else {
+      w.from = Math.min(w.from, t.start);
+      w.to = Math.max(w.to, t.stop);
+    }
+  }
+  return [...m.values()].sort((a, b) => b.from - a.from);
+}
+
+/** Path windows per multiCall. */
+const PATH_BATCH = 4;
+
+/**
+ * Step 2 — the GPS points, a few windows at a time; `onBatch` gets each
+ * batch as it lands so the map can draw while the rest is still loading.
+ * Returns the devices that had a window cut off at the result limit.
+ */
+export async function fetchPaths(
+  api: GeotabApi,
+  windows: PathWindow[],
+  onBatch: (points: Map<string, LogPoint[]>, done: number, total: number) => boolean | void
+): Promise<string[]> {
+  const truncated = new Set<string>();
+  for (let i = 0; i < windows.length; i += PATH_BATCH) {
+    const batch = windows.slice(i, i + PATH_BATCH);
+    const res = await apiMultiCall<unknown[]>(
+      api,
+      batch.map((w) => ["Get", { typeName: "LogRecord", search: { deviceSearch: { id: w.deviceId }, fromDate: new Date(w.from).toISOString(), toDate: new Date(w.to).toISOString() }, resultsLimit: RESULTS_LIMIT }] as [string, unknown])
+    );
+    const points = new Map<string, LogPoint[]>();
+    batch.forEach((w, n) => {
+      const raw = res[n] ?? [];
+      if (raw.length >= RESULTS_LIMIT) truncated.add(w.deviceId);
+      const list = points.get(w.deviceId) ?? [];
+      for (const r of raw) {
+        const p = normalizeLog(r);
+        if (p) list.push(p);
+      }
+      points.set(w.deviceId, list);
+    });
+    // Returning false stops the read (the user moved on to another period or selection).
+    if (onBatch(points, Math.min(windows.length, i + batch.length), windows.length) === false) break;
+  }
+  return [...truncated];
+}
+
+/** Add newly read points to what is already held for each device, keeping time order. */
+export function mergePoints(held: Map<string, LogPoint[]>, add: Map<string, LogPoint[]>): Map<string, LogPoint[]> {
+  const out = new Map(held);
+  for (const [id, pts] of add) {
+    const all = [...(out.get(id) ?? []), ...pts].sort((a, b) => a.t - b.t);
+    out.set(id, all.filter((p, i) => i === 0 || p.t !== all[i - 1].t));
   }
   return out;
 }

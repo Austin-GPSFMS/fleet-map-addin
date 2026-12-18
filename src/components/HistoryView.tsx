@@ -7,10 +7,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import { Banner, Button } from "@geotab/zenith";
-import type { DeviceInfo, GeotabApi, LocalPrefs, RuleInfo, SpeedLimitPoint, TripView, ZoneInfo } from "../types";
-import { fetchAddresses, fetchHistory, fetchSpeedLimits, friendlyError } from "../api/geotab";
-import { dateTimeText, dayLabel, distanceText, durationText, escapeHtml, speedText, speedValue, timeText, toDateInput } from "../utils/format";
-import { MAX_HISTORY_ASSETS, SPEED_BANDS, buildTrips, limitAt, nearestPoint, resolveRange, speedBandLabels, speedSegments, stoppedMs, totals, type RangeSel } from "../utils/trips";
+import type { DeviceInfo, ExceptionInfo, GeotabApi, LocalPrefs, LogPoint, RuleInfo, SpeedLimitPoint, TripRaw, TripView, ZoneInfo } from "../types";
+import { fetchAddresses, fetchPaths, fetchSpeedLimits, fetchTripList, friendlyError, mergePoints, pathWindows } from "../api/geotab";
+import { dateTimeText, dayKey, dayLabel, distanceText, durationText, escapeHtml, speedText, speedValue, timeText, toDateInput } from "../utils/format";
+import { MAX_HISTORY_ASSETS, SPEED_BANDS, buildTrips, limitAt, nearestPoint, resolveRange, speedBandLabels, speedSegments, stoppedMs, totals, zonesAt, type RangeSel } from "../utils/trips";
 import { downloadCsv, tripsToCsv } from "../utils/csv";
 import { MapPane } from "./MapPane";
 import { Triangle, triangleSvg } from "./icons";
@@ -18,6 +18,8 @@ import { Triangle, triangleSvg } from "./icons";
 interface HistoryViewProps {
   api: GeotabApi;
   devices: Map<string, DeviceInfo>;
+  /** Assets in Restricted Data Mode — no GPS, so no path. */
+  restrictedIds: string[];
   /** Selected assets, in the order they were picked. */
   selectedIds: string[];
   rules: Map<string, RuleInfo>;
@@ -37,25 +39,38 @@ const PRESETS: Array<{ label: string; sel: RangeSel }> = [
   { label: "Last 7 days", sel: { kind: "last7" } },
 ];
 
-interface Loaded {
-  trips: TripView[];
+/** Re-fit the map once this many path batches are in, so the newest day is framed early. */
+const PATHS_FIRST_FIT = 4;
+
+interface Raw {
+  trips: TripRaw[];
+  exceptions: ExceptionInfo[];
+  ids: string[];
+  from: number;
+  to: number;
   label: string;
-  truncated: string[];
 }
 
-export function HistoryView({ api, devices, selectedIds, rules, zones, metric, prefs, onPrefs, driverNames, ensureDrivers, reloadNonce }: HistoryViewProps) {
+export function HistoryView({ api, devices, restrictedIds, selectedIds, rules, zones, metric, prefs, onPrefs, driverNames, ensureDrivers, reloadNonce }: HistoryViewProps) {
   const [map, setMap] = useState<L.Map | null>(null);
   const [range, setRange] = useState<RangeSel>({ kind: "today" });
   const [customFrom, setCustomFrom] = useState(() => toDateInput(new Date()));
   const [customTo, setCustomTo] = useState(() => toDateInput(new Date()));
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [raw, setRaw] = useState<Raw | null>(null);
+  const [logs, setLogs] = useState<Map<string, LogPoint[]>>(new Map());
+  const [addresses, setAddresses] = useState<Map<string, string>>(new Map());
+  const [paths, setPaths] = useState<{ done: number; total: number } | null>(null);
+  const [truncated, setTruncated] = useState<string[]>([]);
   const [limits, setLimits] = useState<Map<string, SpeedLimitPoint[]>>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [fitNonce, setFitNonce] = useState(0);
   const layerRef = useRef<L.LayerGroup | null>(null);
   const hoverRef = useRef<L.Tooltip | null>(null);
   const runRef = useRef(0);
+  /** Set once the user pans or zooms after a load — the map then stops re-fitting itself. */
+  const userMoved = useRef(false);
 
   const idsKey = selectedIds.join(",");
   const tooMany = selectedIds.length > MAX_HISTORY_ASSETS;
@@ -65,14 +80,22 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
     return "error" in r ? r.error : null;
   }, [range]);
 
-  // Load whenever the assets or the period change (shortly after, so ticking several assets is one load).
+  /**
+   * Load in the order the screen needs it:
+   *   1. trips + exceptions (one small request) → the list and the stops show at once;
+   *   2. the GPS path, only for the days that have trips, newest day first, drawn as it arrives;
+   *   3. addresses and posted limits.
+   */
   useEffect(() => {
     if (!selectedIds.length || tooMany || rangeProblem) {
-      setLoaded(null);
+      runRef.current += 1;
+      setRaw(null);
       setBusy(null);
+      setPaths(null);
       return;
     }
     const run = ++runRef.current;
+    const live = () => run === runRef.current;
     const timer = window.setTimeout(async () => {
       const r = resolveRange(range, new Date());
       if ("error" in r) return;
@@ -80,41 +103,75 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
       setError(null);
       try {
         const ids = selectedIds.filter((id) => devices.has(id));
-        const data = await fetchHistory(api, ids, r.from, r.to, (done, total) => run === runRef.current && setBusy(`Loading trips… ${done} of ${total} assets`));
-        if (run !== runRef.current) return;
-        const names = new Map(ids.map((id) => [id, devices.get(id)!.name]));
-        const base = { logs: data.logs, exceptions: data.exceptions, rules, zones, assetNames: names, assetOrder: ids, from: r.from.getTime(), to: r.to.getTime() };
-        let trips = buildTrips({ ...base, trips: data.trips, addresses: new Map() });
-        setLoaded({ trips, label: r.label, truncated: data.truncated });
+        const data = await fetchTripList(api, ids, r.from, r.to);
+        if (!live()) return;
+        userMoved.current = false;
+        setRaw({ trips: data.trips, exceptions: data.exceptions, ids, from: r.from.getTime(), to: r.to.getTime(), label: r.label });
+        setLogs(new Map());
+        setAddresses(new Map());
+        setLimits(new Map());
+        setTruncated([]);
         setActiveKey(null);
         setBusy(null);
-        ensureDrivers(trips.map((t) => t.driverId).filter(Boolean));
-        // Niceties after the trips are on screen: addresses for stops outside a zone, posted limits for the hover.
-        const needAddress = trips.filter((t) => !t.stopPlace && t.stopLat != null && t.stopLng != null).map((t) => ({ id: t.id, lat: t.stopLat as number, lng: t.stopLng as number }));
+        setFitNonce((n) => n + 1);
+        ensureDrivers(data.trips.map((t) => t.driverId).filter(Boolean));
+
+        const windows = pathWindows(data.trips, dayKey);
+        if (windows.length) setPaths({ done: 0, total: windows.length });
+        const cut = await fetchPaths(api, windows, (points, done, total) => {
+          if (!live()) return false;
+          setLogs((held) => mergePoints(held, points));
+          setPaths({ done, total });
+          if (done === PATHS_FIRST_FIT || done === total) setFitNonce((n) => n + 1);
+        });
+        if (!live()) return;
+        setPaths(null);
+        setTruncated(cut);
+
+        const needAddress = data.trips.filter((t) => t.stopLat != null && t.stopLng != null && !zonesAt(t.stopLat, t.stopLng, zones).length).map((t) => ({ id: t.id, lat: t.stopLat as number, lng: t.stopLng as number }));
         if (needAddress.length) {
-          const addresses = await fetchAddresses(api, needAddress);
-          if (run !== runRef.current) return;
-          if (addresses.size) {
-            trips = buildTrips({ ...base, trips: data.trips, addresses });
-            setLoaded({ trips, label: r.label, truncated: data.truncated });
-          }
+          const found = await fetchAddresses(api, needAddress);
+          if (!live()) return;
+          setAddresses(found);
         }
         const lim = new Map<string, SpeedLimitPoint[]>();
         for (const id of ids) {
-          if (!trips.some((t) => t.deviceId === id)) continue;
+          if (!data.trips.some((t) => t.deviceId === id)) continue;
           lim.set(id, await fetchSpeedLimits(api, id, r.from.getTime(), r.to.getTime()));
-          if (run !== runRef.current) return;
+          if (!live()) return;
         }
         setLimits(lim);
       } catch (e) {
-        if (run !== runRef.current) return;
+        if (!live()) return;
         setError(friendlyError(e));
         setBusy(null);
+        setPaths(null);
       }
-    }, 450);
+    }, 250);
     return () => window.clearTimeout(timer);
     // devices/rules/zones are stable for the life of the page; reloadNonce forces a re-read.
   }, [api, idsKey, rangeKey, tooMany, rangeProblem, reloadNonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const trips = useMemo<TripView[]>(() => {
+    if (!raw) return [];
+    return buildTrips({ trips: raw.trips, logs, exceptions: raw.exceptions, rules, zones, addresses, assetNames: new Map(raw.ids.map((id) => [id, devices.get(id)?.name ?? id])), assetOrder: raw.ids, from: raw.from, to: raw.to });
+  }, [raw, logs, addresses, rules, zones, devices]);
+
+  useEffect(() => {
+    if (!map) return;
+    const moved = () => {
+      userMoved.current = true;
+    };
+    const el = map.getContainer();
+    el.addEventListener("mousedown", moved);
+    el.addEventListener("wheel", moved, { passive: true });
+    el.addEventListener("touchstart", moved, { passive: true });
+    return () => {
+      el.removeEventListener("mousedown", moved);
+      el.removeEventListener("wheel", moved);
+      el.removeEventListener("touchstart", moved);
+    };
+  }, [map]);
 
   useEffect(() => {
     if (!map) return;
@@ -126,7 +183,6 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
     };
   }, [map]);
 
-  const trips = loaded?.trips ?? [];
   const multi = selectedIds.length > 1;
   const colorBy = prefs.colorBy;
 
@@ -208,9 +264,10 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
     }
   }, [map, trips, activeKey, colorBy, metric, limits, multi]);
 
-  // Fit: everything after a load, the one trip when selected.
+  // Fit: after the trip list lands and again once paths are in (unless the user has moved the map); the one trip when selected.
   useEffect(() => {
     if (!map || !trips.length) return;
+    if (!activeKey && userMoved.current) return;
     const src = activeKey ? trips.filter((t) => t.key === activeKey) : trips;
     const pts: L.LatLngTuple[] = [];
     for (const t of src) {
@@ -218,8 +275,9 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
       if (t.stopLat != null && t.stopLng != null) pts.push([t.stopLat, t.stopLng]);
     }
     if (pts.length) map.fitBounds(L.latLngBounds(pts), { padding: [50, 50], maxZoom: 16 });
-  }, [map, loaded, activeKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [map, fitNonce, activeKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const restrictedSelected = selectedIds.filter((id) => restrictedIds.includes(id)).map((id) => devices.get(id)?.name ?? id);
   const sum = useMemo(() => totals(trips), [trips]);
   const days = useMemo(() => {
     const m = new Map<string, TripView[]>();
@@ -282,9 +340,14 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
           {error}
         </Banner>
       ) : null}
-      {loaded?.truncated.length ? (
+      {restrictedSelected.length ? (
+        <Banner type="info" header="Restricted Data Mode">
+          {restrictedSelected.join(", ")} {restrictedSelected.length === 1 ? "is" : "are"} in Restricted Data Mode, so GPS coordinates are unavailable and no path can be drawn for {restrictedSelected.length === 1 ? "it" : "them"}.
+        </Banner>
+      ) : null}
+      {truncated.length ? (
         <Banner type="warning" header="Path may be incomplete">
-          {loaded.truncated.map((id) => devices.get(id)?.name ?? id).join(", ")} returned the maximum number of GPS points for one request. Pick a shorter period to see the whole path.
+          {truncated.map((id) => devices.get(id)?.name ?? id).join(", ")} returned the maximum number of GPS points for one day. Part of that day's path may be missing.
         </Banner>
       ) : null}
 
@@ -306,10 +369,11 @@ export function HistoryView({ api, devices, selectedIds, rules, zones, metric, p
           </div>
           <div className="fm-list">
             {busy ? <div className="fm-empty fm-progress">{busy}</div> : null}
+            {paths ? <div className="fm-paths fm-progress">Drawing paths… {paths.done} of {paths.total}</div> : null}
             {!selectedIds.length ? <div className="fm-empty">Pick one or more assets in the search box above to see their trips.</div> : null}
             {tooMany ? <div className="fm-empty">Trips history shows up to {MAX_HISTORY_ASSETS} assets at a time — {selectedIds.length} are selected. Remove a few in the search box above.</div> : null}
             {rangeProblem && selectedIds.length ? <div className="fm-empty">{rangeProblem}</div> : null}
-            {!busy && loaded && !trips.length ? <div className="fm-empty">No trips for {loaded.label}.</div> : null}
+            {!busy && raw && !trips.length ? <div className="fm-empty">No trips for {raw.label}.</div> : null}
             {days.map(([day, list]) => (
               <div key={day} className="fm-day">
                 <div className="fm-day-head">

@@ -5,13 +5,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
-import { Button } from "@geotab/zenith";
+import { Banner, Button } from "@geotab/zenith";
 import type { FaultInfo, GeotabApi, LiveAsset, LocalPrefs, ZoneInfo } from "../types";
 import { fetchRecentFaults, friendlyError } from "../api/geotab";
 import { flagDurationText } from "../utils/flags";
 import { agoText, dateTimeText, durationText, escapeHtml, speedText } from "../utils/format";
 import { MapPane } from "./MapPane";
-import { STATE_LABEL, StateDot, Triangle, assetMarkerHtml } from "./icons";
+import { FlagRow, STATE_LABEL, StateDot, Triangle, assetMarkerHtml } from "./icons";
 
 interface LiveViewProps {
   api: GeotabApi;
@@ -34,9 +34,12 @@ const FAULT_HOURS = 24;
 
 type SortKey = "name" | "flags" | "status";
 
+/** Only assets with a real position are drawn: never one in Restricted Data Mode (its coordinates are a placeholder). */
 function hasPosition(a: LiveAsset): boolean {
-  return !!a.status && !(a.status.lat === 0 && a.status.lng === 0);
+  return a.state !== "restricted" && a.state !== "unknown" && !!a.status;
 }
+
+const LIST_FLAGS = 4;
 
 function tooltipHtml(a: LiveAsset, metric: boolean, now: number): string {
   const s = a.status;
@@ -57,6 +60,7 @@ export function LiveView({ api, assets, scopeKey, metric, now, prefs, onPrefs, z
   const fittedKeyRef = useRef<string | null>(null);
 
   const located = useMemo(() => assets.filter(hasPosition), [assets]);
+  const offMap = assets.length - located.length;
   const detail = detailId ? (assets.find((a) => a.device.id === detailId) ?? null) : null;
 
   useEffect(() => {
@@ -117,7 +121,7 @@ export function LiveView({ api, assets, scopeKey, metric, now, prefs, onPrefs, z
     const list = [...assets];
     if (sort === "flags") list.sort((a, b) => b.flags.length - a.flags.length || a.device.name.localeCompare(b.device.name, undefined, { numeric: true }));
     if (sort === "status") {
-      const rank = { driving: 0, stopped: 1, offline: 2, unknown: 3 } as const;
+      const rank = { driving: 0, stopped: 1, offline: 2, restricted: 3, unknown: 4 } as const;
       list.sort((a, b) => rank[a.state] - rank[b.state] || a.device.name.localeCompare(b.device.name, undefined, { numeric: true }));
     }
     return list;
@@ -133,6 +137,7 @@ export function LiveView({ api, assets, scopeKey, metric, now, prefs, onPrefs, z
             <div className="fm-side-head">
               <span>
                 <b>{assets.length}</b> asset{assets.length === 1 ? "" : "s"}
+                {offMap ? <span className="fm-sub">{offMap} not on the map (restricted or no position)</span> : null}
               </span>
               <label className="fm-muted">
                 Sort by{" "}
@@ -154,12 +159,11 @@ export function LiveView({ api, assets, scopeKey, metric, now, prefs, onPrefs, z
                       {a.state === "driving" && a.status ? ` · ${speedText(a.status.speed, metric)}` : ""}
                       {a.state === "stopped" && a.status?.stateMs != null ? ` · ${durationText(a.status.stateMs)}` : ""}
                       {a.state === "offline" && a.status ? ` · last heard ${agoText(a.status.dateTime, now)}` : ""}
+                      {a.state === "restricted" ? " · not shown on the map" : ""}
                     </span>
                   </span>
                   <span className="fm-row-flags">
-                    {a.flags.map((f) => (
-                      <Triangle key={f.ruleId} color={f.color} size={16} title={`${f.name} — ${flagDurationText(f, now, durationText)}`} />
-                    ))}
+                    <FlagRow flags={a.flags} max={LIST_FLAGS} titleOf={(f) => `${f.name} — ${flagDurationText(f, now, durationText)}`} />
                   </span>
                 </button>
               ))}
@@ -213,6 +217,7 @@ function AssetDetail({ api, asset, metric, now, driverNames, onBack, onLocate, o
   }, [api, id]);
 
   const s = asset.status;
+  const restricted = asset.state === "restricted";
   const driver = s?.driverId ? driverNames.get(s.driverId) || "Driver" : "Unknown driver";
   return (
     <div className="fm-detail">
@@ -224,9 +229,14 @@ function AssetDetail({ api, asset, metric, now, driverNames, onBack, onLocate, o
         </div>
       </div>
       <div className="fm-detail-actions">
-        <Button type="secondary" onClick={onLocate} disabled={!s}>Locate</Button>
+        <Button type="secondary" onClick={onLocate} disabled={!s || restricted}>Locate</Button>
         <Button type="secondary" onClick={onTrips}>Trips</Button>
       </div>
+      {restricted ? (
+        <Banner type="info" header="Restricted Data Mode">
+          {asset.device.name} is in Restricted Data Mode, so its GPS coordinates are currently unavailable and it cannot be displayed on the map. Its exception events are still listed below.
+        </Banner>
+      ) : null}
 
       <section>
         <h4>Events</h4>
@@ -257,18 +267,22 @@ function AssetDetail({ api, asset, metric, now, driverNames, onBack, onLocate, o
           <dt>State</dt>
           <dd>
             {STATE_LABEL[asset.state]}
-            {s?.stateMs != null && asset.state !== "offline" ? ` for ${durationText(s.stateMs)}` : ""}
+            {s?.stateMs != null && (asset.state === "driving" || asset.state === "stopped") ? ` for ${durationText(s.stateMs)}` : ""}
           </dd>
           {s ? (
             <>
-              <dt>Speed</dt>
-              <dd>{speedText(s.speed, metric)}</dd>
+              {restricted ? null : (
+                <>
+                  <dt>Speed</dt>
+                  <dd>{speedText(s.speed, metric)}</dd>
+                </>
+              )}
               <dt>Last update</dt>
               <dd>{dateTimeText(s.dateTime)} ({agoText(s.dateTime, now)})</dd>
               <dt>Driver</dt>
               <dd>{driver}</dd>
               <dt>Position</dt>
-              <dd>{s.lat.toFixed(5)}, {s.lng.toFixed(5)}</dd>
+              <dd>{restricted ? "Unavailable (Restricted Data Mode)" : `${s.lat.toFixed(5)}, ${s.lng.toFixed(5)}`}</dd>
             </>
           ) : null}
         </dl>
