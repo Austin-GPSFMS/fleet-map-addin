@@ -174,6 +174,7 @@ with sync_playwright() as p:
     ok(page.locator(".fm-legend").get_by_text("under 25 mph").is_visible(), "history: speed legend (mph for this user)")
     ok(page.locator(".fm-trip", has_text="Stopped at Demo ").count() == n1, "history: each stop named by its zone")
     ok(page.locator(".fm-exc").count() > 0 and page.locator(".fm-exc-host").count() > 0, "history: exceptions listed on the trip and drawn on the path")
+    ok(page.locator(".fm-exc", has_text="Speeding").count() == 0 and page.locator(".fm-exc", has_text="Extended idle").count() > 0, "history: only rules ticked in Settings appear on trips (built-in Speeding is unticked)")
     page.wait_for_timeout(400)
     page.screenshot(path=str(SHOTS / "4-history.png"))
     page.locator(".fm-trip").first.click()

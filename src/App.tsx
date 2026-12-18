@@ -338,7 +338,7 @@ export default function App({ api: realApi, focusNonce, active }: AppProps) {
       <div className={`fm-view${tab === "history" ? "" : " fm-view--hidden"}`}>
         <ErrorBoundary label="trips history">
           {ready ? (
-            <HistoryView api={api} devices={devices} restrictedIds={restrictedNames} selectedIds={selectedIds} rules={rules} zones={zones} metric={metric} prefs={prefs} onPrefs={onPrefs} driverNames={driverNames} ensureDrivers={ensureDrivers} reloadNonce={refreshNonce} />
+            <HistoryView api={api} devices={devices} restrictedIds={restrictedNames} selectedIds={selectedIds} rules={rules} enabledRules={enabledRules} zones={zones} metric={metric} prefs={prefs} onPrefs={onPrefs} driverNames={driverNames} ensureDrivers={ensureDrivers} reloadNonce={refreshNonce} />
           ) : null}
         </ErrorBoundary>
       </div>

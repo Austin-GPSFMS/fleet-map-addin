@@ -23,6 +23,8 @@ interface HistoryViewProps {
   /** Selected assets, in the order they were picked. */
   selectedIds: string[];
   rules: Map<string, RuleInfo>;
+  /** The rules ticked in Settings — only their exceptions are listed and drawn. */
+  enabledRules: Set<string>;
   zones: ZoneInfo[];
   metric: boolean;
   prefs: LocalPrefs;
@@ -51,7 +53,7 @@ interface Raw {
   label: string;
 }
 
-export function HistoryView({ api, devices, restrictedIds, selectedIds, rules, zones, metric, prefs, onPrefs, driverNames, ensureDrivers, reloadNonce }: HistoryViewProps) {
+export function HistoryView({ api, devices, restrictedIds, selectedIds, rules, enabledRules, zones, metric, prefs, onPrefs, driverNames, ensureDrivers, reloadNonce }: HistoryViewProps) {
   const [map, setMap] = useState<L.Map | null>(null);
   const [range, setRange] = useState<RangeSel>({ kind: "today" });
   const [customFrom, setCustomFrom] = useState(() => toDateInput(new Date()));
@@ -154,8 +156,8 @@ export function HistoryView({ api, devices, restrictedIds, selectedIds, rules, z
 
   const trips = useMemo<TripView[]>(() => {
     if (!raw) return [];
-    return buildTrips({ trips: raw.trips, logs, exceptions: raw.exceptions, rules, zones, addresses, assetNames: new Map(raw.ids.map((id) => [id, devices.get(id)?.name ?? id])), assetOrder: raw.ids, from: raw.from, to: raw.to });
-  }, [raw, logs, addresses, rules, zones, devices]);
+    return buildTrips({ trips: raw.trips, logs, exceptions: raw.exceptions.filter((e) => enabledRules.has(e.ruleId)), rules, zones, addresses, assetNames: new Map(raw.ids.map((id) => [id, devices.get(id)?.name ?? id])), assetOrder: raw.ids, from: raw.from, to: raw.to });
+  }, [raw, logs, addresses, rules, enabledRules, zones, devices]);
 
   useEffect(() => {
     if (!map) return;
@@ -209,7 +211,10 @@ export function HistoryView({ api, devices, restrictedIds, selectedIds, rules, z
         }
         // Exceptions along the path, in the rule's colour.
         for (const e of t.exceptions) {
-          if (e.points.length >= 2) {
+          // A rule that is on for (nearly) the whole trip — "Ignition ON", "After hours" — gets its triangle only;
+          // painting it would hide the speed colours under one solid line.
+          const wholeTrip = e.to - e.from >= 0.9 * (t.stop - t.start);
+          if (e.points.length >= 2 && !wholeTrip) {
             const ll = e.points.map((p) => [p.lat, p.lng] as L.LatLngTuple);
             L.polyline(ll, { color: "#1c2b39", weight: 10, opacity: dim ? 0.15 : 0.9, interactive: false }).addTo(layer);
             L.polyline(ll, { color: e.color, weight: 7, opacity, interactive: false }).addTo(layer);

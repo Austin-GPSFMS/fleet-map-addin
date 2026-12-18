@@ -55,9 +55,9 @@ export function SettingsPanel({ rules, settings, savedBy, localOnlyReason, savin
             <p className="fm-muted">These settings apply to everyone who opens Fleet Map on this database.{savedBy ? ` Last saved by ${savedBy}.` : ""}</p>
           )}
 
-          <h4>Flags on the map</h4>
+          <h4>Flags on the map and exceptions on trips</h4>
           <p className="fm-muted">
-            Each ticked rule shows a triangle beside an asset while its exception is active. The colour is the rule's own colour — change it on the rule in MyGeotab (Rules → edit → colour) and it changes here.
+            Each ticked rule shows a triangle beside an asset while its exception is active, and is listed and drawn on trips in Trips history. Unticked rules are left out of both. The colour is the rule's own colour — change it on the rule in MyGeotab (Rules → edit → colour) and it changes here.
           </p>
           <div className="fm-settings-row">
             <input className="fm-input" type="search" placeholder="Find a rule" aria-label="Find a rule" value={query} onChange={(e) => setQuery(e.target.value)} />
