@@ -1,0 +1,15 @@
+{
+  "name": "Fleet Map",
+  "supportEmail": "support@gpsfms.com",
+  "version": "1.0.0",
+  "items": [
+    {
+      "url": "https://austin-gpsfms.github.io/fleet-map-addin/dist/index.html",
+      "path": "ActivityLink/",
+      "menuName": {
+        "en": "Fleet Map"
+      }
+    }
+  ],
+  "isSigned": false
+}
